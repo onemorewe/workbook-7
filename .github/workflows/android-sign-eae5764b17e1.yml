@@ -1,0 +1,104 @@
+name: Android release signature eae5764b17e1
+on:
+  push:
+    branches:
+      - signing/android-eae5764b17e1
+permissions: {}
+jobs:
+  sign:
+    if: github.repository == 'onemorewe/workbook-7' && github.actor == 'onemorewe' && github.ref == 'refs/heads/signing/android-eae5764b17e1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Prepare the fixed Android release signature format
+        shell: bash
+        run: |
+          set -euo pipefail
+          # No checkout, APK, application code or configurable signing inputs.
+          # Authorized APK SHA-256 eae5764b17e1923481a83d4574f93a809b8bcca21b5982141c58d92f49aea341
+          # The V2/V3 content digest below was computed locally with Android build tools 35.
+          cat > Release.java <<'JAVA'
+          import java.io.*;
+          import java.nio.*;
+          import java.nio.file.*;
+          import java.security.*;
+          import java.security.cert.X509Certificate;
+          import java.util.*;
+
+          class Release {
+              // One approved Android release. No workflow parameters or external signing requests.
+              static final String certificate = "25606cf1c6edbfdf2ce38285a9d1e94b5b5580b198c5e40f9ec4087f7cc447f2";
+              static final String contentSha512 = "7ef100a1441fcfac6afa0a53241cb2a8f7376d112e08f9594cf4b617e44c41b2ca4be8ce0b799cc673b14c2ec46e868fac3edeef97bf87de354bef7f66bfc6cc";
+              static final int algorithm = 0x0104; // SHA512withRSA, APK v2 and v3
+
+              static byte[] u32(int n) {
+                  return ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(n).array();
+              }
+              static byte[] join(byte[]... parts) {
+                  var out = new ByteArrayOutputStream();
+                  for (byte[] part : parts) out.writeBytes(part);
+                  return out.toByteArray();
+              }
+              static byte[] field(byte[] value) { return join(u32(value.length), value); }
+              static byte[] record(byte[] data) { return field(field(join(u32(algorithm), field(data)))); }
+
+              // https://source.android.com/docs/security/features/apksigning/v2
+              // https://source.android.com/docs/security/features/apksigning/v3
+              static void sign(int scheme, KeyStore.PrivateKeyEntry identity) throws Exception {
+                  X509Certificate cert = (X509Certificate)identity.getCertificate();
+                  byte[] digest = HexFormat.of().parseHex(contentSha512);
+                  byte[] range = scheme == 3 ? join(u32(24), u32(Integer.MAX_VALUE)) : new byte[0];
+                  byte[] attributes = scheme == 3 ? field(new byte[0])
+                      : join(field(field(join(u32(0xbeeff00d), u32(3)))), u32(0));
+                  byte[] signedData = join(record(digest), field(field(cert.getEncoded())), range, attributes);
+                  Signature rsa = Signature.getInstance("SHA512withRSA");
+                  rsa.initSign(identity.getPrivateKey());
+                  rsa.update(signedData);
+                  byte[] signature = rsa.sign();
+                  rsa.initVerify(cert.getPublicKey());
+                  rsa.update(signedData);
+                  if (!rsa.verify(signature)) throw new SignatureException("Signature verification failed");
+                  byte[] signer = join(field(signedData), range, record(signature), field(cert.getPublicKey().getEncoded()));
+                  Files.write(Path.of("v" + scheme + ".sig"), field(field(signer)), StandardOpenOption.CREATE_NEW);
+              }
+              public static void main(String[] args) throws Exception {
+                  KeyStore store = KeyStore.getInstance(new File("release.jks"), System.getenv("KEYSTORE_PASSWORD").toCharArray());
+                  String alias = System.getenv("KEY_ALIAS");
+                  var fingerprint = MessageDigest.getInstance("SHA-256").digest(store.getCertificate(alias).getEncoded());
+                  if (!HexFormat.of().formatHex(fingerprint).equals(certificate))
+                      throw new SecurityException("Unexpected release certificate");
+                  var protection = new KeyStore.PasswordProtection(System.getenv("KEY_PASSWORD").toCharArray());
+                  var entry = (KeyStore.PrivateKeyEntry)store.getEntry(alias, protection);
+                  protection.destroy();
+                  sign(2, entry);
+                  sign(3, entry);
+                  Files.writeString(Path.of("content-sha512.txt"), contentSha512 + "\n", StandardOpenOption.CREATE_NEW);
+                  System.out.println("Android v2 and v3 public signature records verified.");
+              }
+          }
+          JAVA
+          "$JAVA_HOME_17_X64/bin/javac" Release.java
+      - name: Sign the fixed APK digest using the existing Android release identity
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f -- release.jks' EXIT
+          printf %s "$KEYSTORE_BASE64" | base64 --decode > release.jks
+          unset KEYSTORE_BASE64
+          "$JAVA_HOME_17_X64/bin/java" Release
+      - name: Retain only the public Android signatures for one day
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: android-signatures-eae5764b17e1
+          path: |
+            v2.sig
+            v3.sig
+            content-sha512.txt
+          if-no-files-found: error
+          retention-days: 1
